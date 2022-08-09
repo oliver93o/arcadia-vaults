@@ -30,6 +30,14 @@ import "./interfaces/IMainRegistry.sol";
          For whitelists or liquidation strategies specific to your protocol, contact: dev at arcadia.finance
  */
 contract Vault {
+
+    /**
+     * @dev Storage slot with the address of the current implementation.
+     *      This is the keccak-256 hash of "eip1967.proxy.implementation" subtracted by 1.
+     */
+    bytes32 internal constant _IMPLEMENTATION_SLOT =
+        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
     uint256 public constant yearlyBlocks = 2628000;
 
     /*///////////////////////////////////////////////////////////////
@@ -56,7 +64,7 @@ contract Vault {
 
     address public owner;
 
-    bool public initialized;
+    uint16 public vaultVersion;
 
     struct debtInfo {
         uint128 _openDebt;
@@ -68,6 +76,10 @@ contract Vault {
     }
 
     debtInfo public debt;
+
+    struct AddressSlot {
+        address value;
+    }
 
     event OwnershipTransferred(
         address indexed previousOwner,
@@ -105,6 +117,26 @@ contract Vault {
     modifier onlyOwner() {
         require(msg.sender == owner, "You are not the owner");
         _;
+    }
+
+     /**
+     * @dev Returns an `AddressSlot` with member `value` located at `slot`.
+     */
+    function getAddressSlot(bytes32 slot)
+        internal
+        pure
+        returns (AddressSlot storage r)
+    {
+        assembly {
+            r.slot := slot
+        }
+    }
+
+    /**
+     * @dev Stores a new address in the EIP1967 implementation slot.
+     */
+    function _setImplementation(address newImplementation) external onlyFactory {
+        getAddressSlot(_IMPLEMENTATION_SLOT).value = newImplementation;
     }
 
     /**
@@ -148,9 +180,11 @@ contract Vault {
         uint256 numeraire,
         address stable,
         address stakeContract,
-        address irmAddress
+        address irmAddress,
+        uint16 _vaultVersion
     ) external payable {
-        require(initialized == false);
+        require(vaultVersion == 0, "V_I: Already initialized!");
+        require(_vaultVersion != 0, "V_I: Invalid vault version");
         _registryAddress = registryAddress;
         owner = _owner;
         debt._collThres = 150;
@@ -160,7 +194,7 @@ contract Vault {
         _stakeContract = stakeContract;
         _irmAddress = irmAddress;
 
-        initialized = true;
+        vaultVersion = _vaultVersion;
     }
 
     /** 
