@@ -1,10 +1,8 @@
 /** 
-    This is a private, unpublished repository.
-    All rights reserved to Arcadia Finance.
-    Any modification, publication, reproduction, commercialization, incorporation, 
-    sharing or any other kind of use of any part of this code or derivatives thereof is not allowed.
-    
-    SPDX-License-Identifier: UNLICENSED
+    Created by Arcadia Finance
+    https://www.arcadia.finance
+
+    SPDX-License-Identifier: BUSL-1.1
  */
 pragma solidity >=0.8.0 <0.9.0;
 
@@ -21,17 +19,25 @@ import "./interfaces/IMainRegistry.sol";
   * @title An Arcadia Vault used to deposit a combination of all kinds of assets
   * @author Arcadia Finance
   * @notice Users can use this vault to deposit assets (ERC20, ERC721, ERC1155, ...). 
-            The vault will denominate all the pooled assets into one numeraire (one unit of account, like usd or eth).
+            The vault will denominate all the pooled assets into one baseCurrency (one unit of account, like usd or eth).
             An increase of value of one asset will offset a decrease in value of another asset.
             Users can take out a credit line against the single denominated value.
             Ensure your total value denomination remains above the liquidation threshold, or risk being liquidated!
   * @dev A vault is a smart contract that will contain multiple assets.
-         Using getValue(<numeraire>), the vault returns the combined total value of all (whitelisted) assets the vault contains.
+         Using getValue(<baseCurrency>), the vault returns the combined total value of all (whitelisted) assets the vault contains.
          Integrating this vault as means of collateral management for your own protocol that requires collateral is encouraged.
          Arcadia's vault functions will guarantee you a certain value of the vault.
          For whitelists or liquidation strategies specific to your protocol, contact: dev at arcadia.finance
  */
 contract Vault {
+
+    /**
+     * @dev Storage slot with the address of the current implementation.
+     *      This is the keccak-256 hash of "eip1967.proxy.implementation" subtracted by 1.
+     */
+    bytes32 internal constant _IMPLEMENTATION_SLOT =
+        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
     uint256 public constant yearlyBlocks = 2628000;
 
     /*///////////////////////////////////////////////////////////////
@@ -52,13 +58,19 @@ contract Vault {
     address public _stakeContract;
     address public _irmAddress;
 
+
+
+    // ACCESS CONTROL
+    address public owner;
+    mapping(address => bool) public allowed;
+
+
     // Each vault has a certain 'life', equal to the amount of times the vault is liquidated.
     // Used by the liquidator contract for proceed claims
     uint256 public life;
 
-    address public owner;
-
     bool public initialized;
+    uint16 public vaultVersion;
 
     struct debtInfo {
         uint128 _openDebt;
@@ -66,10 +78,14 @@ contract Vault {
         uint8 _liqThres; //2 decimals precision (factor 100)
         uint64 _yearlyInterestRate; //18 decimals precision (factor 10**18)
         uint32 _lastBlock;
-        uint8 _numeraire;
+        uint8 _baseCurrency;
     }
 
     debtInfo public debt;
+
+    struct AddressSlot {
+        address value;
+    }
 
     event OwnershipTransferred(
         address indexed previousOwner,
@@ -88,9 +104,24 @@ contract Vault {
     modifier onlyFactory() {
         require(
             msg.sender == IMainRegistry(_registryAddress).factoryAddress(),
-            "VL: Not factory"
+            "VL: You are not the factory"
         );
         _;
+    }
+
+    /**
+     * @dev Throws if called by any account other than the factory adress.
+     */
+    modifier onlyAuthorized() {
+        require(
+            allowed[msg.sender],
+            "VL: You are not authorized"
+        );
+        _;
+    }
+
+    function authorize(address user, bool isAuthorized) external onlyOwner {
+        allowed[user] = isAuthorized;
     }
 
     /*///////////////////////////////////////////////////////////////
@@ -105,8 +136,29 @@ contract Vault {
      * @dev Throws if called by any account other than the owner.
      */
     modifier onlyOwner() {
-        require(msg.sender == owner, "You are not the owner");
+        require(msg.sender == owner, "VL: You are not the owner");
         _;
+    }
+
+     /**
+     * @dev Returns an `AddressSlot` with member `value` located at `slot`.
+     */
+    function getAddressSlot(bytes32 slot)
+        internal
+        pure
+        returns (AddressSlot storage r)
+    {
+        assembly {
+            r.slot := slot
+        }
+    }
+
+    /**
+     * @dev Stores a new address in the EIP1967 implementation slot & updates the vault version.
+     */
+    function upgradeVault(address newImplementation, uint16 newVersion) external onlyFactory {
+        vaultVersion = newVersion;
+        getAddressSlot(_IMPLEMENTATION_SLOT).value = newImplementation;
     }
 
     /**
@@ -138,7 +190,6 @@ contract Vault {
          Costly function (156k gas)
     @param _owner The tx.origin: the sender of the 'createVault' on the factory
     @param registryAddress The 'beacon' contract to which should be looked at for external logic.
-    @param stable The contract address of the Arcadia Finance issued stablecoin, pegged to the Numeraire of the vault
     @param stakeContract The stake contract in which stablecoin can be staked. 
                          Used when syncing debt: interest in stable is minted to stakecontract.
     @param irmAddress The contract address of the InterestRateModule, which calculates the interest rate
@@ -147,22 +198,20 @@ contract Vault {
     function initialize(
         address _owner,
         address registryAddress,
-        uint256 numeraire,
-        address stable,
         address stakeContract,
-        address irmAddress
+        address irmAddress,
+        uint16 _vaultVersion
     ) external payable {
-        require(initialized == false);
+        require(vaultVersion == 0, "V_I: Already initialized!");
+        require(_vaultVersion != 0, "V_I: Invalid vault version");
         _registryAddress = registryAddress;
         owner = _owner;
         debt._collThres = 150;
         debt._liqThres = 110;
-        debt._numeraire = uint8(numeraire);
-        _stable = stable;
         _stakeContract = stakeContract;
         _irmAddress = irmAddress;
-
-        initialized = true;
+        (,,,,_stable,) = IMainRegistry(registryAddress).baseCurrencyToInformation(0);
+        vaultVersion = _vaultVersion;
     }
 
     /** 
@@ -251,26 +300,22 @@ contract Vault {
             "Transfer from failed"
         );
 
-        bool addrSeen;
         uint256 erc20StoredLength = _erc20Stored.length;
         for (uint256 i; i < erc20StoredLength; ) {
             if (_erc20Stored[i] == ERC20Address) {
-                addrSeen = true;
-                break;
+                return;
             }
             unchecked {
                 ++i;
             }
         }
 
-        if (!addrSeen) {
-            _erc20Stored.push(ERC20Address); //TODO: see what the most gas efficient manner is to store/read/loop over this list to avoid duplicates
-        }
+        _erc20Stored.push(ERC20Address); //TODO: see what the most gas efficient manner is to store/read/loop over this list to avoid duplicates
     }
 
     /** 
     @notice Internal function used to deposit ERC721 tokens.
-    @dev Used for all tokens types = 1. Note the safeTransferFrom. No amounts are given since ERC721 are one-off's.
+    @dev Used for all tokens types = 1. Note the transferFrom. No amounts are given since ERC721 are one-off's.
          After successful transfer, the function pushes the ERC721 address to the stored token and stored ID array.
          This may cause duplicates in the ERC721 stored addresses array, but this is intended. 
     @param _from Address the tokens should be taken from. This address must have pre-approved the proxy vault.
@@ -339,7 +384,7 @@ contract Vault {
     @dev All arrays should be of same length, each index in each array corresponding
          to the same asset that will get withdrawn. If multiple asset IDs of the same contract address
          are to be withdrawn, the assetAddress must be repeated in assetAddresses.
-         The ERC20 get withdrawn by transferFrom. ERC721 & ERC1155 using safeTransferFrom.
+         The ERC20 get withdrawn by transfers. ERC721 & ERC1155 using safeTransferFrom.
          Can only be called by the proxy vault owner.
          Will fail if balance on proxy vault is not sufficient for one of the withdrawals.
          Will fail if "the value after withdrawal / open debt (including unrealised debt) > collateral threshold".
@@ -406,7 +451,7 @@ contract Vault {
                     _assetAddresses,
                     _assetIds,
                     _assetAmounts,
-                    debt._numeraire
+                    debt._baseCurrency
                 );
             uint256 vaultValue = sumElementsOfList(valuesPerCreditRating);
             uint256 minCollValue;
@@ -444,14 +489,20 @@ contract Vault {
 
         if (IERC20(ERC20Address).balanceOf(address(this)) == 0) {
             uint256 erc20StoredLength = _erc20Stored.length;
-            for (uint256 i; i < erc20StoredLength; ) {
-                if (_erc20Stored[i] == ERC20Address) {
-                    _erc20Stored[i] = _erc20Stored[erc20StoredLength - 1];
-                    _erc20Stored.pop();
-                    break;
-                }
-                unchecked {
-                    ++i;
+
+            if (erc20StoredLength == 1) {
+                // there was only one ERC20 stored on the contract, safe to remove list
+                _erc20Stored.pop();
+            } else {
+                for (uint256 i; i < erc20StoredLength; ) {
+                    if (_erc20Stored[i] == ERC20Address) {
+                        _erc20Stored[i] = _erc20Stored[erc20StoredLength - 1];
+                        _erc20Stored.pop();
+                        break;
+                    }
+                    unchecked {
+                        ++i;
+                    }
                 }
             }
         }
@@ -638,13 +689,13 @@ contract Vault {
     }
 
     /** 
-    @notice Returns the total value of the vault in a specific numeraire (0 = USD, 1 = ETH, more can be added)
+    @notice Returns the total value of the vault in a specific baseCurrency (0 = USD, 1 = ETH, more can be added)
     @dev Fetches all stored assets with their amounts on the proxy vault.
-         Using a specified numeraire, fetches the value of all assets on the proxy vault in said numeraire.
-    @param numeraire Numeraire to return the value in. For example, 0 (USD) or 1 (ETH).
-    @return vaultValue Total value stored on the vault, expressed in numeraire.
+         Using a specified baseCurrency, fetches the value of all assets on the proxy vault in said baseCurrency.
+    @param baseCurrency BaseCurrency to return the value in. For example, 0 (USD) or 1 (ETH).
+    @return vaultValue Total value stored on the vault, expressed in baseCurrency.
   */
-    function getValue(uint8 numeraire)
+    function getValue(uint8 baseCurrency)
         public
         view
         returns (uint256 vaultValue)
@@ -658,8 +709,28 @@ contract Vault {
             assetAddresses,
             assetIds,
             assetAmounts,
-            numeraire
+            baseCurrency
         );
+    }
+
+    /** 
+    @notice Sets the baseCurrency of a vault.
+    @dev First checks if there is no locked value. If there is no value locked then the baseCurrency gets changed to the param
+  */
+    function setBaseCurrency(uint256 newBaseCurrency) public onlyAuthorized {
+        require(getOpenDebt() == 0, "VL: Can't change baseCurrency when openDebt > 0");
+        require(newBaseCurrency + 1 <= IMainRegistry(_registryAddress).baseCurrencyCounter(), "VL: baseCurrency not found");
+        _setBaseCurrency(newBaseCurrency);
+    }
+
+    /** 
+    @notice Internal function: sets baseCurrency.
+    @param newBaseCurrency the new baseCurrency for the vault.
+  */
+    function _setBaseCurrency(
+        uint256 newBaseCurrency
+    ) private {
+        debt._baseCurrency = uint8(newBaseCurrency); //Change this to where ever it is going to be actually set
     }
 
     /** 
@@ -684,7 +755,7 @@ contract Vault {
                 assetAddresses,
                 assetIds,
                 assetAmounts,
-                debt._numeraire
+                debt._baseCurrency
             );
 
         _setYearlyInterestRate(ValuesPerCreditRating, minCollValue);
@@ -843,7 +914,7 @@ contract Vault {
                 _assetAddresses,
                 _assetIds,
                 _assetAmounts,
-                debt._numeraire
+                debt._baseCurrency
             );
         uint256 vaultValue = sumElementsOfList(valuesPerCreditRating);
 
@@ -889,7 +960,7 @@ contract Vault {
 
     /** 
     @notice Calculates the remaining credit the owner of the proxy vault can take out.
-    @dev Returns the remaining credit in the numeraire in which the proxy vault is initialised.
+    @dev Returns the remaining credit in the baseCurrency in which the proxy vault is initialised.
     @return remainingCredit The remaining amount of credit a user can take, 
                             returned in the decimals of the stablecoin.
   */
@@ -898,7 +969,7 @@ contract Vault {
         view
         returns (uint256 remainingCredit)
     {
-        uint256 currentValue = getValue(debt._numeraire);
+        uint256 currentValue = getValue(debt._baseCurrency);
         uint256 openDebt = getOpenDebt();
 
         uint256 maxAllowedCredit;
@@ -970,7 +1041,7 @@ contract Vault {
         returns (bool success)
     {
         //gas: 35 gas cheaper to not take debt into memory
-        uint256 totalValue = getValue(debt._numeraire);
+        uint256 totalValue = getValue(debt._baseCurrency);
         uint256 leftHand;
         uint256 rightHand;
 
@@ -992,7 +1063,7 @@ contract Vault {
                 owner,
                 debt._openDebt,
                 debt._liqThres,
-                debt._numeraire
+                debt._baseCurrency
             ),
             "Failed to start auction!"
         );
