@@ -8,6 +8,7 @@ import { PricingModule, IPricingModule } from "../AbstractPricingModule.sol";
 import { IMainRegistry } from "../interfaces/IMainRegistry.sol";
 import { INonfungiblePositionManager } from "./interfaces/INonfungiblePositionManager.sol";
 import { IUniswapV3Pool } from "./interfaces/IUniswapV3Pool.sol";
+import { IERC20 } from "./interfaces/IERC20.sol";
 import { TickMath } from "./libraries/TickMath.sol";
 import { FullMath } from "./libraries/FullMath.sol";
 import { PoolAddress } from "./libraries/PoolAddress.sol";
@@ -21,6 +22,12 @@ import { SafeCastLib } from "lib/solmate/src/utils/SafeCastLib.sol";
  * @title Pricing Module for Uniswap V3 Liquidity Positions.
  * @author Pragma Labs
  * @notice The pricing logic and basic information for Uniswap V3 Liquidity Positions.
+ * @dev This Pricing Module only takes into account the value of the principal
+ * (the actual Liquidity Position), not the value of accrued fees.
+ * This is a deliberate choice to reduce complexity and gas usage.
+ * A reference implementation (non audited as of deployment of this contract)
+ * for a Pricing Module with fees can be found here:
+ * https://github.com/arcadia-finance/arcadia-vaults/blob/main/src/PricingModules/Uniswap-V3/UniswapV3WithFeesPricingModule.sol
  * @dev The UniswapV3PricingModule will not price the LP-tokens via direct price oracles,
  * it will break down liquidity positions in the underlying tokens (ERC20s).
  * Only LP tokens for which the underlying tokens are allowed as collateral can be priced.
@@ -37,6 +44,8 @@ contract UniswapV3PricingModule is PricingModule {
 
     // Map asset => uniswapV3Factory.
     mapping(address => address) public assetToV3Factory;
+    // Map asset => assetUnit.
+    mapping(address => uint256) public unit;
 
     // The Arcadia Pricing Module for standard ERC20 tokens (the underlying assets).
     PricingModule immutable erc20PricingModule;
@@ -136,149 +145,124 @@ contract UniswapV3PricingModule is PricingModule {
         returns (uint256 valueInUsd, uint256, uint256 collateralFactor, uint256 liquidationFactor)
     {
         // Use variables as much as possible in local context, to avoid stack too deep errors.
-        address asset = getValueInput.asset;
-        uint256 id = getValueInput.assetId;
-        uint256 baseCurrency = getValueInput.baseCurrency;
         address token0;
         address token1;
-        uint256 usdPriceToken0;
-        uint256 usdPriceToken1;
-        uint256 principal0;
-        uint256 principal1;
         {
             int24 tickLower;
             int24 tickUpper;
             uint128 liquidity;
-            (,, token0, token1,, tickLower, tickUpper, liquidity,,,,) = INonfungiblePositionManager(asset).positions(id);
+            (,, token0, token1,, tickLower, tickUpper, liquidity,,,,) =
+                INonfungiblePositionManager(getValueInput.asset).positions(getValueInput.assetId);
 
             // Uniswap Pools can be manipulated, we can't rely on the current price (or tick).
             // We use Chainlink oracles of the underlying assets to calculate the flashloan resistant current price.
-            // usdPriceToken is the USD price for 10**18 (or 1 WAD) of tokens, it has a precision of: 36-tokenDecimals.
-            (usdPriceToken0,,,) = PricingModule(erc20PricingModule).getValue(
-                GetValueInput({ asset: token0, assetId: 0, assetAmount: FixedPointMathLib.WAD, baseCurrency: 0 })
+            // usdPriceToken is the USD price for 10**tokenDecimals of tokens, it has 18 decimals precision.
+            (uint256 usdPriceToken0,,,) = PricingModule(erc20PricingModule).getValue(
+                GetValueInput({ asset: token0, assetId: 0, assetAmount: unit[token0], baseCurrency: 0 })
             );
-            (usdPriceToken1,,,) = PricingModule(erc20PricingModule).getValue(
-                GetValueInput({ asset: token1, assetId: 0, assetAmount: FixedPointMathLib.WAD, baseCurrency: 0 })
+            (uint256 usdPriceToken1,,,) = PricingModule(erc20PricingModule).getValue(
+                GetValueInput({ asset: token1, assetId: 0, assetAmount: unit[token1], baseCurrency: 0 })
             );
+
+            // If the Usd price of one of the tokens is 0, the LP-token will also have a value of 0.
+            if (usdPriceToken0 == 0 || usdPriceToken1 == 0) return (0, 0, 0, 0);
 
             // Calculate amount0 and amount1 of the principal (the actual liquidity position).
-            (principal0, principal1) =
+            (uint256 amount0, uint256 amount1) =
                 _getPrincipalAmounts(tickLower, tickUpper, liquidity, usdPriceToken0, usdPriceToken1);
-        }
-
-        {
-            // Calculate amount0 and amount1 of the accumulated fees.
-            (uint256 fee0, uint256 fee1) = _getFeeAmounts(asset, id);
 
             // Calculate the total value in USD, with 18 decimals precision.
-            // usdPriceToken has precision: 36-tokenDecimals.
-            // (principal0 + fee0) has precision: tokenDecimals.
-            valueInUsd = usdPriceToken0.mulDivDown(principal0 + fee0, FixedPointMathLib.WAD)
-                + usdPriceToken1.mulDivDown(principal1 + fee1, FixedPointMathLib.WAD);
+            valueInUsd =
+                usdPriceToken0.mulDivDown(amount0, unit[token0]) + usdPriceToken1.mulDivDown(amount1, unit[token1]);
         }
 
         {
             // Fetch the risk variables of the underlying tokens for the given baseCurrency.
             (uint256 collateralFactor0, uint256 liquidationFactor0) =
-                PricingModule(erc20PricingModule).getRiskVariables(token0, baseCurrency);
+                PricingModule(erc20PricingModule).getRiskVariables(token0, getValueInput.baseCurrency);
             (uint256 collateralFactor1, uint256 liquidationFactor1) =
-                PricingModule(erc20PricingModule).getRiskVariables(token1, baseCurrency);
+                PricingModule(erc20PricingModule).getRiskVariables(token1, getValueInput.baseCurrency);
 
-            // We take the most conservative factor of both underlying assets.
+            // We take the most conservative (lowest) factor of both underlying assets.
             // If one token loses in value compared to the other token, Liquidity Providers will be relatively more exposed
             // to the asset that loses value. This is especially true for Uniswap V3: when the current tick is outside of the
             // liquidity range the LP is fully exposed to a single asset.
-            collateralFactor = collateralFactor0 > collateralFactor1 ? collateralFactor1 : collateralFactor0;
-            liquidationFactor = liquidationFactor0 > liquidationFactor1 ? liquidationFactor1 : liquidationFactor0;
+            collateralFactor = collateralFactor0 < collateralFactor1 ? collateralFactor0 : collateralFactor1;
+            liquidationFactor = liquidationFactor0 < liquidationFactor1 ? liquidationFactor0 : liquidationFactor1;
         }
 
         return (valueInUsd, 0, collateralFactor, liquidationFactor);
     }
 
+    /**
+     * @notice Calculates the underlying token amounts of a liquidity position, given external trusted prices.
+     * @param tickLower The lower tick of the liquidity position.
+     * @param tickUpper The upper tick of the liquidity position.
+     * @param priceToken0 The price of token0 in USD, with 18 decimals precision.
+     * @param priceToken1 The price of token1 in USD, with 18 decimals precision.
+     * @return amount0 The amount of underlying token0 tokens.
+     * @return amount1 The amount of underlying token1 tokens.
+     */
     function _getPrincipalAmounts(
         int24 tickLower,
         int24 tickUpper,
         uint128 liquidity,
-        uint256 usdPriceToken0,
-        uint256 usdPriceToken1
+        uint256 priceToken0,
+        uint256 priceToken1
     ) internal pure returns (uint256 amount0, uint256 amount1) {
-        // Calculate the square root of the relative rate sqrt(token1/token0) from the USD-price of both tokens.
+        // Calculate the square root of the relative rate sqrt(token1/token0) from the trusted USD-price of both tokens.
         // sqrtPriceX96 is a binary fixed point number with 96 digits precision.
-        uint160 sqrtPriceX96 = _getSqrtPriceX96(usdPriceToken0, usdPriceToken1);
+        uint160 sqrtPriceX96 = _getSqrtPriceX96(priceToken0, priceToken1);
 
-        // Calculate amount0 and amount1 of the principal (the actual liquidity position).
+        // Calculate amount0 and amount1 of the principal (the liquidity position without accumulated fees).
         (amount0, amount1) = LiquidityAmounts.getAmountsForLiquidity(
             sqrtPriceX96, TickMath.getSqrtRatioAtTick(tickLower), TickMath.getSqrtRatioAtTick(tickUpper), liquidity
         );
     }
 
+    /**
+     * @notice Calculates the square root of the price (token1/token0).
+     * @param priceToken0 The price of token0 in USD, with 18 decimals precision.
+     * @param priceToken1 The price of token1 in USD, with 18 decimals precision.
+     * @return sqrtPriceX96 The square root of the price (token1/token0), with 96 binary precision.
+     * @dev The price in Uniswap V3 is defined as:
+     * price = amountToken1/amountToken0.
+     * The usdPriceToken is defined as: usdPriceToken = amountUsd/amountToken.
+     * => amountToken = amountUsd/usdPriceToken.
+     * Hence we can derive the Uniswap V3 price as:
+     * price = (amountUsd/usdPriceToken1)/(amountUsd/usdPriceToken0) = usdPriceToken0/usdPriceToken1.
+     */
     function _getSqrtPriceX96(uint256 priceToken0, uint256 priceToken1) internal pure returns (uint160 sqrtPriceX96) {
-        uint256 priceXd18 = priceToken1.mulDivDown(FixedPointMathLib.WAD, priceToken0);
+        // Both priceTokens have 18 decimals precision and result of division should also have 18 decimals precision.
+        // -> multiply by 10**18
+        uint256 priceXd18 = priceToken0.mulDivDown(FixedPointMathLib.WAD, priceToken1);
         uint256 sqrtPriceXd18 = FixedPointMathLib.sqrt(priceXd18);
 
         // Change sqrtPrice from a decimal fixed point number with 18 digits to a binary fixed point number with 96 digits.
-        sqrtPriceX96 = uint160(sqrtPriceXd18 << FixedPoint96.RESOLUTION / FixedPointMathLib.WAD);
-    }
-
-    function _getFeeAmounts(address asset, uint256 id) internal view returns (uint256 amount0, uint256 amount1) {
-        address factory = assetToV3Factory[asset]; // Have to cache the factory address to avoid a stack too deep error.
-        (
-            ,
-            ,
-            address token0,
-            address token1,
-            uint24 fee,
-            int24 tickLower,
-            int24 tickUpper,
-            uint128 liquidity,
-            uint256 feeGrowthInside0LastX128,
-            uint256 feeGrowthInside1LastX128,
-            uint256 tokensOwed0,
-            uint256 tokensOwed1
-        ) = INonfungiblePositionManager(asset).positions(id);
-
-        (uint256 feeGrowthInside0CurrentX128, uint256 feeGrowthInside1CurrentX128) =
-            _getFeeGrowthInside(factory, token0, token1, fee, tickLower, tickUpper);
-
-        // Calculate the total amount of fees by adding the already realized fees (tokensOwed), to the accumulated fees
-        // since the last time the position was updated ((feeGrowthInsideCurrentX128 - feeGrowthInsideLastX128) * liquidity).
-        amount0 = FullMath.mulDiv(feeGrowthInside0CurrentX128 - feeGrowthInside0LastX128, liquidity, FixedPoint128.Q128)
-            + tokensOwed0;
-        amount1 = FullMath.mulDiv(feeGrowthInside1CurrentX128 - feeGrowthInside1LastX128, liquidity, FixedPoint128.Q128)
-            + tokensOwed1;
-    }
-
-    function _getFeeGrowthInside(
-        address factory,
-        address token0,
-        address token1,
-        uint24 fee,
-        int24 tickLower,
-        int24 tickUpper
-    ) internal view returns (uint256 feeGrowthInside0X128, uint256 feeGrowthInside1X128) {
-        IUniswapV3Pool pool = IUniswapV3Pool(PoolAddress.computeAddress(factory, token0, token1, fee));
-
-        // To calculate the pending fees, the actual current tick has to be used, even if the pool would be manipulated.
-        (, int24 tickCurrent,,,,,) = pool.slot0();
-        (,, uint256 lowerFeeGrowthOutside0X128, uint256 lowerFeeGrowthOutside1X128,,,,) = pool.ticks(tickLower);
-        (,, uint256 upperFeeGrowthOutside0X128, uint256 upperFeeGrowthOutside1X128,,,,) = pool.ticks(tickUpper);
-
-        // Calculate the fee growth inside of the Liquidity Range since the last time the position was updated.
-        if (tickCurrent < tickLower) {
-            feeGrowthInside0X128 = lowerFeeGrowthOutside0X128 - upperFeeGrowthOutside0X128;
-            feeGrowthInside1X128 = lowerFeeGrowthOutside1X128 - upperFeeGrowthOutside1X128;
-        } else if (tickCurrent < tickUpper) {
-            feeGrowthInside0X128 = pool.feeGrowthGlobal0X128() - lowerFeeGrowthOutside0X128 - upperFeeGrowthOutside0X128;
-            feeGrowthInside1X128 = pool.feeGrowthGlobal1X128() - lowerFeeGrowthOutside1X128 - upperFeeGrowthOutside1X128;
-        } else {
-            feeGrowthInside0X128 = upperFeeGrowthOutside0X128 - lowerFeeGrowthOutside0X128;
-            feeGrowthInside1X128 = upperFeeGrowthOutside1X128 - lowerFeeGrowthOutside1X128;
-        }
+        sqrtPriceX96 = uint160((sqrtPriceXd18 << FixedPoint96.RESOLUTION) / FixedPointMathLib.WAD);
     }
 
     /*///////////////////////////////////////////////////////////////
                     RISK VARIABLES MANAGEMENT
     ///////////////////////////////////////////////////////////////*/
+
+    /**
+     * @notice Sets the maximum exposure for an underlying asset.
+     * @param asset The contract address of the underlying asset.
+     * @param maxExposure The maximum protocol wide exposure to the underlying asset.
+     * @dev Can only be called by the Risk Manager, which can be different from the owner.
+     */
+    function setExposureOfAsset(address asset, uint256 maxExposure) public override {
+        // Authorization that only Risk Manager can set a new maxExposure is done in parent function.
+        super.setExposureOfAsset(asset, maxExposure);
+
+        // If the maximum exposure for an asset is set for the first time, check that the asset can be priced
+        // by the erc20PricingModule and also store the unit of the underlying asset.
+        if (exposure[asset].exposure == 0) {
+            require(PricingModule(erc20PricingModule).inPricingModule(asset), "PMUV3_SEOA: Unknown asset");
+            unit[asset] = 10 ** IERC20(asset).decimals();
+        }
+    }
 
     /**
      * @notice Processes the deposit of an asset.
@@ -299,42 +283,49 @@ contract UniswapV3PricingModule is PricingModule {
         (,, address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint128 liquidity,,,,) =
             INonfungiblePositionManager(asset).positions(assetId);
 
-        IUniswapV3Pool pool = IUniswapV3Pool(PoolAddress.computeAddress(assetToV3Factory[asset], token0, token1, fee));
+        {
+            IUniswapV3Pool pool =
+                IUniswapV3Pool(PoolAddress.computeAddress(assetToV3Factory[asset], token0, token1, fee));
 
-        // We calculate current tick via the TWAP price. TWAP prices can be manipulated, but it is costly (not atomic).
-        // We do not use the TWAP price to calculate the current value of the asset, only to ensure ensure that the deposited Liquidity Range
-        // hence the risk of manipulation is acceptable since it can never be used to steal funds (only to deposit ranges further than 5x).
-        int24 tickCurrent = _getTickTwap(pool);
+            // We calculate current tick via the TWAP price. TWAP prices can be manipulated, but it is costly (not atomic).
+            // We do not use the TWAP price to calculate the current value of the asset, only to ensure ensure that the deposited Liquidity Range
+            // hence the risk of manipulation is acceptable since it can never be used to steal funds (only to deposit ranges further than 5x).
+            int24 tickCurrent = _getTwat(pool);
 
-        // The liquidity must be in an acceptable range (from 0.2x to 5X the current price).
-        // Tick difference defined as: (sqrt(1.0001))log(sqrt(5)) = 16095.2
-        require(tickCurrent - tickLower <= 16_095, "PMUV3_PD: Range not in limits");
-        require(tickUpper - tickCurrent <= 16_095, "PMUV3_PD: Range not in limits");
+            // The liquidity must be in an acceptable range (from 0.2x to 5X the current price).
+            // Tick difference defined as: (sqrt(1.0001))log(sqrt(5)) = 16095.2
+            require(tickCurrent - tickLower <= 16_095, "PMUV3_PD: Range not in limits");
+            require(tickUpper - tickCurrent <= 16_095, "PMUV3_PD: Range not in limits");
+        }
 
         // Cache sqrtRatio.
         uint160 sqrtRatioLowerX96 = TickMath.getSqrtRatioAtTick(tickLower);
         uint160 sqrtRatioUpperX96 = TickMath.getSqrtRatioAtTick(tickUpper);
 
         // Calculate the maximal possible exposure to each underlying asset.
-        uint128 amount0Max = SafeCastLib.safeCastTo128(
-            LiquidityAmounts.getAmount0ForLiquidity(sqrtRatioLowerX96, sqrtRatioUpperX96, liquidity)
-        );
-        uint128 amount1Max = SafeCastLib.safeCastTo128(
-            LiquidityAmounts.getAmount1ForLiquidity(sqrtRatioLowerX96, sqrtRatioUpperX96, liquidity)
-        );
+        uint256 amount0Max = LiquidityAmounts.getAmount0ForLiquidity(sqrtRatioLowerX96, sqrtRatioUpperX96, liquidity);
+        uint256 amount1Max = LiquidityAmounts.getAmount1ForLiquidity(sqrtRatioLowerX96, sqrtRatioUpperX96, liquidity);
 
-        // Update exposure to underlying assets.
-        require(
-            exposure[token0].exposure + amount0Max <= exposure[token0].maxExposure, "PMUV3_PD: Exposure not in limits"
-        );
-        require(
-            exposure[token1].exposure + amount1Max <= exposure[token1].maxExposure, "PMUV3_PD: Exposure not in limits"
-        );
-        exposure[token0].exposure += amount0Max;
-        exposure[token1].exposure += amount1Max;
+        // Calculate updated exposure.
+        uint256 exposure0 = amount0Max + exposure[token0].exposure;
+        uint256 exposure1 = amount1Max + exposure[token1].exposure;
+
+        // Check that exposure doesn't exceed maxExposure
+        require(exposure0 <= exposure[token0].maxExposure, "PMUV3_PD: Exposure not in limits");
+        require(exposure1 <= exposure[token1].maxExposure, "PMUV3_PD: Exposure not in limits");
+
+        // Update exposure
+        // Unsafe casts: we already know from previous requires that exposure is smaller as maxExposure (uint128).
+        exposure[token0].exposure = uint128(exposure0);
+        exposure[token1].exposure = uint128(exposure1);
     }
 
-    function _getTickTwap(IUniswapV3Pool pool) internal view returns (int24 tick) {
+    /**
+     * @notice Calculates the time weighted average tick over 300s.
+     * @param pool The liquidity pool.
+     * @return tick The time weighted average tick over 300s.
+     */
+    function _getTwat(IUniswapV3Pool pool) internal view returns (int24 tick) {
         uint32[] memory secondsAgos = new uint32[](2);
         secondsAgos[1] = 300; // We take a 5 minute time interval.
 
